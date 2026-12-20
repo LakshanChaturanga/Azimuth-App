@@ -22,7 +22,9 @@ import android.media.SoundPool
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.net.Uri
 import android.os.Looper
+import android.os.PowerManager
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.provider.Settings
@@ -68,11 +70,14 @@ object Tracker {
     var bearing = Float.NaN
     private var lastT = 0L
     private var fixT = 0L
+    private var outliers = 0
 
     // Gyro: change of travel direction, measured around the gravity axis (works in a pocket or a hand)
     fun turn(d: Float) { if (!bearing.isNaN()) bearing = ((bearing + d) % 360f + 360f) % 360f }
 
-    fun moving(nowMs: Long) = speed > 0.8f && !bearing.isNaN() && nowMs - fixT < 4000
+    var still = false
+    fun isStill() = still && speed < 2f
+    fun moving(nowMs: Long) = speed > 0.8f && !bearing.isNaN() && nowMs - fixT < 3000 && !isStill()
 
     // Between GPS fixes: keep moving along the gyro-corrected bearing at the last GPS speed
     fun predict(nowMs: Long) {
@@ -90,18 +95,30 @@ object Tracker {
         varM += 0.6 * dt
     }
 
-    // Kalman-style blend of each GPS fix with the predicted position, weighted by GPS accuracy
+    // Kalman-style blend of each GPS fix; glitches and stand-still jitter are ignored
     fun update(l: Location) {
         val a = max(l.accuracy, 3f).toDouble()
+        val sp = if (l.hasSpeed()) l.speed else 0f
+        val spAcc = if (Build.VERSION.SDK_INT >= 26 && l.hasSpeedAccuracy()) l.speedAccuracyMetersPerSecond else 0f
+        val moved = sp > max(1.0f, 2f * spAcc)
         if (!has) { lat = l.latitude; lon = l.longitude; varM = a * a; has = true }
         else {
-            val k = varM / (varM + a * a)
-            lat += k * (l.latitude - lat); lon += k * (l.longitude - lon)
-            varM = (1 - k) * varM
+            val r = FloatArray(1)
+            Location.distanceBetween(lat, lon, l.latitude, l.longitude, r)
+            val dtS = max((System.currentTimeMillis() - fixT) / 1000f, 0.5f)
+            val jump = r[0] > max(40f, l.accuracy * 5f) && r[0] / dtS > 15f
+            if (jump && outliers < 2) { outliers++; return }
+            outliers = 0
+            val jitter = still && sp < 2f && r[0] < max(l.accuracy * 1.5f, 10f)
+            if (!jitter) {
+                val k = varM / (varM + a * a)
+                lat += k * (l.latitude - lat); lon += k * (l.longitude - lon)
+                varM = (1 - k) * varM
+            }
         }
         acc = l.accuracy
         fixT = System.currentTimeMillis(); lastT = fixT
-        speed = if (l.hasSpeed()) l.speed else 0f
+        speed = if (moved) sp else 0f
         if (l.hasBearing() && speed > 1.0f) {
             if (bearing.isNaN()) bearing = l.bearing
             else {
@@ -116,25 +133,68 @@ object Track {
     val pts = ArrayList<DoubleArray>()
     var dist = 0f
     var running = false
+    private var saved = 0
+    private var sinceSave = 0
+    private var appCtx: Context? = null
+
+    fun attach(c: Context) { appCtx = c.applicationContext }
+
+    // Called by the service: restore the route if Android restarted it after killing the app
+    fun init(c: Context, restore: Boolean) {
+        attach(c)
+        if (pts.isNotEmpty()) return
+        try {
+            val f = java.io.File(c.filesDir, "track.csv")
+            if (restore && f.exists()) {
+                f.forEachLine { ln ->
+                    val p = ln.split(",")
+                    val la = p.getOrNull(0)?.toDoubleOrNull(); val lo = p.getOrNull(1)?.toDoubleOrNull()
+                    if (la != null && lo != null) {
+                        if (pts.isNotEmpty()) { val q = pts.last(); val r = FloatArray(1); Location.distanceBetween(q[0], q[1], la, lo, r); dist += r[0] }
+                        pts.add(doubleArrayOf(la, lo))
+                    }
+                }
+                saved = pts.size
+            } else f.delete()
+        } catch (e: Exception) { }
+    }
+
+    fun flush() {
+        val c = appCtx ?: return
+        if (saved >= pts.size) return
+        try {
+            java.io.FileOutputStream(java.io.File(c.filesDir, "track.csv"), true).use { o ->
+                val sb = StringBuilder()
+                for (i in saved until pts.size) sb.append(pts[i][0]).append(',').append(pts[i][1]).append('\n')
+                o.write(sb.toString().toByteArray())
+            }
+            saved = pts.size
+        } catch (e: Exception) { }
+    }
 
     fun add(lat: Double, lon: Double, acc: Float, speed: Float) {
         if (pts.isNotEmpty()) {
             val q = pts.last(); val r = FloatArray(1)
             Location.distanceBetween(q[0], q[1], lat, lon, r)
-            val minStep = if (speed < 0.5f) max(acc, 6f) else max(2.5f, min(acc * 0.5f, 10f))
+            val minStep = if (speed < 0.5f) max(acc * 1.5f, 10f) else max(2.5f, min(acc * 0.5f, 10f))
             if (r[0] < minStep) return
             dist += r[0]
         }
         pts.add(doubleArrayOf(lat, lon))
+        if (++sinceSave >= 15) { sinceSave = 0; flush() }
     }
-    fun clear() { pts.clear(); dist = 0f }
+
+    fun clear() {
+        pts.clear(); dist = 0f; saved = 0; sinceSave = 0
+        try { appCtx?.let { java.io.File(it.filesDir, "track.csv").delete() } } catch (e: Exception) { }
+    }
 
     fun onFix(l: Location) {
         S.loc = l
         S.declination = GeomagneticField(l.latitude.toFloat(), l.longitude.toFloat(), l.altitude.toFloat(), System.currentTimeMillis()).declination
         if (l.accuracy <= 50f) {
             Tracker.update(l)
-            if (running && l.accuracy <= 30f) add(Tracker.lat, Tracker.lon, l.accuracy, l.speed)
+            if (running && l.accuracy <= 30f && !Tracker.isStill()) add(Tracker.lat, Tracker.lon, l.accuracy, l.speed)
         }
     }
 }
@@ -275,10 +335,23 @@ class CalView(c: Context) : View(c) {
 class MapView(c: Context) : View(c) {
     var follow = false
     var manual = false
+    var rotMode = 0            // 0 north-up, 1 heading-up, 2 free (turned by hand)
     var onZoom: ((Boolean) -> Unit)? = null
+    var onMode: ((Int) -> Unit)? = null
     private var sc = 6f
     private var tgt = 6f
     private var pinch = 1f
+    private var rot = 0f
+    private var rotFree = 0f
+    private var lastCx = 0f
+    private var lastCy = 0f
+    private var lastAng = 0f
+    private var twAcc = 0f
+    private var twOn = false
+    private var dLat = 0.0
+    private var dLon = 0.0
+    private var dInit = false
+    private var lastDraw = 0L
     private val scaler = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(d: ScaleGestureDetector): Boolean { pinch = 1f; return true }
         override fun onScale(d: ScaleGestureDetector): Boolean { pinch *= d.scaleFactor; zoom(d.scaleFactor, false); return true }
@@ -292,11 +365,15 @@ class MapView(c: Context) : View(c) {
     private val core = paint(0xFFE8FFE0.toInt(), stroke = 3f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     private val fill = paint(G).apply { style = Paint.Style.FILL }
     private val white = paint(0xFFFFFFFF.toInt()).apply { style = Paint.Style.FILL }
+    private val redFill = paint(0xFFFF4D4D.toInt()).apply { style = Paint.Style.FILL }
+    private val disc = paint(0xCC031008.toInt()).apply { style = Paint.Style.FILL }
     private val whiteS = paint(0xFFFFFFFF.toInt(), stroke = 6f)
     private val accF = paint(0x2239FF14).apply { style = Paint.Style.FILL }
     private val accS = paint(0x8839FF14.toInt(), stroke = 2f)
     private val txt = paint(GT, 26f)
     private val txtB = paint(0xFFFFFFFF.toInt(), 28f, true)
+    private val cardP = paint(G, 34f, true)
+    private val northP = paint(0xFFFF4D4D.toInt(), 36f, true)
     private val lab = paint(GT, 24f).apply { textAlign = Paint.Align.LEFT }
     private val valP = paint(0xFFFFFFFF.toInt(), 26f, true).apply { textAlign = Paint.Align.RIGHT }
     private val head = paint(G, 26f, true).apply { textAlign = Paint.Align.LEFT }
@@ -304,7 +381,39 @@ class MapView(c: Context) : View(c) {
     private val panelB = paint(GD, stroke = 2f)
     private val steps = doubleArrayOf(1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0)
 
-    override fun onTouchEvent(ev: MotionEvent): Boolean { scaler.onTouchEvent(ev); return true }
+    private fun wrap(a: Float) = ((a + 540f) % 360f + 360f) % 360f - 180f
+    private fun angAt(x: Float, y: Float) = Math.toDegrees(atan2((y - lastCy).toDouble(), (x - lastCx).toDouble())).toFloat()
+    private fun twist(ev: MotionEvent) = Math.toDegrees(atan2((ev.getY(1) - ev.getY(0)).toDouble(), (ev.getX(1) - ev.getX(0)).toDouble())).toFloat()
+
+    private fun turn(d: Float) {
+        if (abs(d) < 0.3f || abs(d) > 90f) return
+        if (rotMode != 2) { rotFree = rot; rotMode = 2; onMode?.invoke(2) }
+        rotFree = ((rotFree + d) % 360f + 360f) % 360f
+    }
+
+    // One finger: drag around the center like a dial. Two fingers: twist.
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        scaler.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> lastAng = angAt(ev.x, ev.y)
+            MotionEvent.ACTION_POINTER_DOWN -> if (ev.pointerCount == 2) { lastAng = twist(ev); twAcc = 0f; twOn = false }
+            MotionEvent.ACTION_POINTER_UP -> if (ev.pointerCount == 2) {
+                val k = if (ev.actionIndex == 0) 1 else 0
+                lastAng = angAt(ev.getX(k), ev.getY(k))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount >= 2) {
+                    val a = twist(ev); val d = wrap(a - lastAng); lastAng = a
+                    if (twOn) turn(d) else { twAcc += d; if (abs(twAcc) > 6f) { twOn = true; turn(twAcc) } }
+                } else if (hypot(ev.x - lastCx, ev.y - lastCy) > 60f) {
+                    val a = angAt(ev.x, ev.y); turn(wrap(a - lastAng)); lastAng = a
+                }
+            }
+        }
+        return true
+    }
+
+    fun setMode(m: Int) { rotMode = m; onMode?.invoke(m); invalidate() }
 
     fun zoom(f: Float, sound: Boolean = true) {
         if (!manual) { manual = true; tgt = sc }
@@ -342,23 +451,38 @@ class MapView(c: Context) : View(c) {
         }
     }
 
-    private fun arrow(cv: Canvas, x: Float, y: Float, deg: Float) {
-        cv.save(); cv.translate(x, y); cv.rotate(deg)
-        cv.drawPath(Path().apply { moveTo(0f, -44f); lineTo(-20f, 18f); lineTo(0f, 8f); lineTo(20f, 18f); close() }, white)
-        cv.restore()
+    override fun onDraw(cv: Canvas) {
+        try { render(cv) } catch (e: Exception) { }
+        postInvalidateOnAnimation()
     }
 
-    override fun onDraw(cv: Canvas) {
+    private fun render(cv: Canvas) {
         cv.drawColor(BG)
         val pts = Track.pts
         val w = width.toFloat(); val h = height.toFloat()
-        val cx = w * 0.56f; val cy = h * 0.43f
-        val half = min(w * 0.40f, h * 0.36f)
-        val cur = if (Tracker.has) doubleArrayOf(Tracker.lat, Tracker.lon) else null
+        val now = System.nanoTime()
+        val dt = if (lastDraw == 0L) 0.016f else min((now - lastDraw) / 1e9f, 0.1f)
+        lastDraw = now
+        val cx = w * 0.54f; val cy = h * 0.43f
+        lastCx = cx; lastCy = cy
+        val half = min(w * 0.36f, h * 0.34f)
+
+        // smooth, glitch-free marker: the shown position glides toward the fused position
+        if (Tracker.has) {
+            if (!dInit) { dLat = Tracker.lat; dLon = Tracker.lon; dInit = true }
+            else { val a = 1.0 - exp(-dt * 10.0); dLat += (Tracker.lat - dLat) * a; dLon += (Tracker.lon - dLon) * a }
+        }
+        val cur = if (Tracker.has) doubleArrayOf(dLat, dLon) else null
+
+        val dir = if (Tracker.speed > 1f && !Tracker.bearing.isNaN()) Tracker.bearing else ((S.heading + S.declination) % 360f + 360f) % 360f
+        val rTarget = when (rotMode) { 0 -> 0f; 1 -> -dir; else -> rotFree }
+        rot = if (rotMode == 2) rotFree else rot + wrap(rTarget - rot) * (1f - exp(-dt * 8f))
+        rot = (rot % 360f + 360f) % 360f
+
         val origin = if (follow && cur != null) cur else if (pts.isNotEmpty()) pts[0] else cur
         if (origin == null) {
             cv.drawText(if (Track.running) "Waiting for GPS fix…" else "Tap START to begin mapping", cx, h * 0.8f, txt)
-            drawPanel(cv); postInvalidateOnAnimation(); return
+            drawPanel(cv); return
         }
         val k = cos(Math.toRadians(origin[0]))
         fun px(p: DoubleArray) = ((p[1] - origin[1]) * 111320.0 * k).toFloat()
@@ -369,37 +493,46 @@ class MapView(c: Context) : View(c) {
         if (cur != null) maxR = max(maxR, hypot(px(cur), py(cur)))
         val auto = (half / (maxR * 1.2f)).coerceIn(0.002f, 60f)
         val goal = if (manual) tgt else auto
-        sc += (goal - sc) * 0.15f
+        sc += (goal - sc) * (1f - exp(-dt * 7f))
         if (!manual) tgt = sc
 
         var step = steps.last()
         for (st in steps) if (st * sc >= 80) { step = st; break }
         val stepPx = (step * sc).toFloat()
-        var gx = cx % stepPx
-        while (gx < w) { cv.drawLine(gx, 0f, gx, h, grid); gx += stepPx }
-        var gy = cy % stepPx
-        while (gy < h) { cv.drawLine(0f, gy, w, gy, grid); gy += stepPx }
-        var i = 1
-        while (i <= 6 && i * stepPx <= half * 1.25f) {
-            cv.drawCircle(cx, cy, i * stepPx, ring)
-            val m = step * i
-            cv.drawText(if (m >= 1000) "%.1f km".format(m / 1000) else "${m.roundToInt()} m", cx, cy - i * stepPx - 8f, txt)
-            i++
-        }
-        cv.drawText("N ▲", w - 70f, 60f, txt)
-        cv.drawText(if (manual) "ZOOM: MANUAL" else "ZOOM: AUTO", w - 130f, 100f, txt)
-
         fun sx(p: DoubleArray) = cx + px(p) * sc
         fun sy(p: DoubleArray) = cy + py(p) * sc
+
+        // ---- world layer: turns with the map ----
+        cv.save()
+        cv.rotate(rot, cx, cy)
+        val big = hypot(w, h)
+        val nLines = (big / stepPx).toInt() + 1
+        for (n in -nLines..nLines) {
+            val gx = cx + n * stepPx; cv.drawLine(gx, cy - big, gx, cy + big, grid)
+            val gy = cy + n * stepPx; cv.drawLine(cx - big, gy, cx + big, gy, grid)
+        }
+        var i = 1
+        while (i <= 6 && i * stepPx <= half * 1.25f) { cv.drawCircle(cx, cy, i * stepPx, ring); i++ }
+
+        var startS: FloatArray? = null
+        var youS: FloatArray? = null
         if (pts.isNotEmpty()) {
+            val n = pts.size
+            val xs = FloatArray(n + 1); val ys = FloatArray(n + 1)
+            for (j in 0 until n) { xs[j] = sx(pts[j]); ys[j] = sy(pts[j]) }
+            var m = n
+            if (Track.running && cur != null) { xs[n] = sx(cur); ys[n] = sy(cur); m = n + 1 }
             val path = Path()
-            for (j in pts.indices) { if (j == 0) path.moveTo(sx(pts[j]), sy(pts[j])) else path.lineTo(sx(pts[j]), sy(pts[j])) }
-            if (Track.running && cur != null) path.lineTo(sx(cur), sy(cur))
+            path.moveTo(xs[0], ys[0])
+            if (m == 2) path.lineTo(xs[1], ys[1])
+            else if (m > 2) {
+                for (j in 1 until m - 1) path.quadTo(xs[j], ys[j], (xs[j] + xs[j + 1]) / 2f, (ys[j] + ys[j + 1]) / 2f)
+                path.lineTo(xs[m - 1], ys[m - 1])
+            }
             cv.drawPath(path, glow); cv.drawPath(path, outline); cv.drawPath(path, route); cv.drawPath(path, core)
-            val st = pts[0]
-            cv.drawCircle(sx(st), sy(st), 16f, whiteS)
-            cv.drawCircle(sx(st), sy(st), 7f, fill)
-            cv.drawText("START", sx(st), sy(st) - 30f, txtB)
+            cv.drawCircle(xs[0], ys[0], 16f, whiteS)
+            cv.drawCircle(xs[0], ys[0], 7f, fill)
+            startS = floatArrayOf(xs[0], ys[0])
         }
         if (cur != null) {
             val ex = sx(cur); val ey = sy(cur)
@@ -408,12 +541,47 @@ class MapView(c: Context) : View(c) {
             cv.drawCircle(ex, ey, 30f + 8f * sin(System.nanoTime() / 3e8f), paint(0x6639FF14, stroke = 4f))
             cv.drawCircle(ex, ey, 20f, white)
             cv.drawCircle(ex, ey, 13f, fill)
-            val dir = if (Tracker.speed > 1f && !Tracker.bearing.isNaN()) Tracker.bearing else S.heading + S.declination
-            arrow(cv, ex, ey - 62f, dir)
-            cv.drawText("YOU", ex, ey + 62f, txtB)
+            val rd = Math.toRadians(dir.toDouble())
+            cv.save()
+            cv.translate(ex + 56f * sin(rd).toFloat(), ey - 56f * cos(rd).toFloat()); cv.rotate(dir)
+            cv.drawPath(Path().apply { moveTo(0f, -26f); lineTo(-18f, 16f); lineTo(0f, 8f); lineTo(18f, 16f); close() }, white)
+            cv.restore()
+            youS = floatArrayOf(ex, ey)
         }
+        cv.restore()
+
+        // ---- upright labels ----
+        val rr = Math.toRadians(rot.toDouble())
+        fun scr(p: FloatArray): FloatArray {
+            val dx = p[0] - cx; val dy = p[1] - cy
+            return floatArrayOf((cx + dx * cos(rr) - dy * sin(rr)).toFloat(), (cy + dx * sin(rr) + dy * cos(rr)).toFloat())
+        }
+        i = 1
+        while (i <= 6 && i * stepPx <= half * 1.25f) {
+            val m = step * i
+            cv.drawText(if (m >= 1000) "%.1f km".format(m / 1000) else "${m.roundToInt()} m", cx, cy - i * stepPx - 8f, txt)
+            i++
+        }
+        startS?.let { val p = scr(it); cv.drawText("START", p[0], p[1] - 30f, txtB) }
+        youS?.let { val p = scr(it); cv.drawText("YOU", p[0], p[1] + 62f, txtB) }
+
+        // N / E / S / W around the map: shows which way every side points
+        val letters = arrayOf("N", "E", "S", "W")
+        for (q in 0..3) {
+            val a = Math.toRadians((q * 90f + rot).toDouble())
+            val lx = cx + half * 1.12f * sin(a).toFloat(); val ly = cy - half * 1.12f * cos(a).toFloat()
+            cv.drawCircle(lx, ly, 26f, disc)
+            cv.drawText(letters[q], lx, ly + 12f, if (q == 0) northP else cardP)
+        }
+        // north needle
+        val nx = w - 64f; val ny = 72f
+        cv.drawCircle(nx, ny, 38f, ring)
+        cv.save(); cv.rotate(rot, nx, ny)
+        cv.drawPath(Path().apply { moveTo(nx, ny - 32f); lineTo(nx - 10f, ny + 4f); lineTo(nx + 10f, ny + 4f); close() }, redFill)
+        cv.restore()
+        cv.drawText(when (rotMode) { 0 -> "NORTH-UP"; 1 -> "HEADING-UP"; else -> "FREE" }, w - 140f, 144f, txt)
+        cv.drawText(if (manual) "ZOOM: MANUAL" else "ZOOM: AUTO", w - 140f, 180f, txt)
         drawPanel(cv)
-        postInvalidateOnAnimation()
     }
 }
 
@@ -462,6 +630,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         window.statusBarColor = BG; window.navigationBarColor = BG
         sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        Track.attach(applicationContext)
         compass = CompassView(this); cal = CalView(this); map = MapView(this)
 
         sp = SoundPool.Builder().setMaxStreams(2).setAudioAttributes(
@@ -517,6 +686,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         addMini(mini("+", 24f) { map.zoom(1.6f) })
         addMini(mini("−", 24f) { map.zoom(1f / 1.6f) })
         addMini(mini("FIT", 12f) { map.fit() })
+        var modeBtn: TextView? = null
+        modeBtn = mini("N▲", 14f) { map.setMode(if (map.rotMode == 0) 1 else 0) }
+        map.onMode = { m -> modeBtn!!.text = when (m) { 0 -> "N▲"; 1 -> "HEAD"; else -> "↻" } }
+        addMini(modeBtn)
         var sndBtn: TextView? = null
         sndBtn = mini("🔊", 20f) {
             soundOn = !soundOn
@@ -584,7 +757,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     // Tracking runs in a foreground service, so it keeps going with the screen off
+    private var askedBattery = false
+    private fun askBattery() {
+        if (askedBattery || Build.VERSION.SDK_INT < 23) return
+        askedBattery = true
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        AlertDialog.Builder(this).setTitle("Keep tracking with the screen off")
+            .setMessage("Allow Azimuth to run without battery restrictions so your route is never cut when the screen turns off.")
+            .setPositiveButton("Allow") { _, _ ->
+                try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) } catch (e: Exception) { }
+            }
+            .setNegativeButton("Not now", null).show()
+    }
+
     private fun startTracking() {
+        askBattery()
         try { lm.removeUpdates(this) } catch (e: Exception) { }
         locOn = false
         val i = Intent(this, TrackService::class.java)

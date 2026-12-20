@@ -29,6 +29,8 @@ class TrackService : Service(), SensorEventListener, LocationListener {
     private val g = FloatArray(3)
     private var lastGyroT = 0L
     private var lastAddT = 0L
+    private var accEma = 0f
+    private var gyEma = 0f
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -48,6 +50,7 @@ class TrackService : Service(), SensorEventListener, LocationListener {
         else startForeground(1, n)
 
         Track.running = true
+        Track.init(applicationContext, i == null)
         sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         if (wl == null) {
@@ -67,14 +70,25 @@ class TrackService : Service(), SensorEventListener, LocationListener {
         try { lm.removeUpdates(this) } catch (e: Exception) { }
         wl?.let { if (it.isHeld) it.release() }
         wl = null
+        Track.flush()
         Track.running = false
     }
 
     override fun onSensorChanged(e: SensorEvent) {
+        try { handle(e) } catch (ex: Exception) { }
+    }
+
+    private fun handle(e: SensorEvent) {
         when (e.sensor.type) {
-            Sensor.TYPE_ACCELEROMETER -> for (i in 0..2) g[i] = g[i] * 0.9f + e.values[i] * 0.1f
+            Sensor.TYPE_ACCELEROMETER -> {
+                var n = 0f
+                for (i in 0..2) { g[i] = g[i] * 0.9f + e.values[i] * 0.1f; val d = e.values[i] - g[i]; n += d * d }
+                accEma = accEma * 0.98f + sqrt(n) * 0.02f
+            }
             Sensor.TYPE_GYROSCOPE -> {
                 val t = e.timestamp
+                gyEma = gyEma * 0.98f + sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]) * 0.02f
+                Tracker.still = accEma < 0.3f && gyEma < 0.1f
                 val gn = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
                 if (lastGyroT != 0L && gn > 1f) {
                     val dt = (t - lastGyroT) / 1e9f
@@ -93,7 +107,7 @@ class TrackService : Service(), SensorEventListener, LocationListener {
     }
 
     override fun onAccuracyChanged(s: Sensor?, acc: Int) {}
-    override fun onLocationChanged(l: Location) { Track.onFix(l) }
+    override fun onLocationChanged(l: Location) { try { Track.onFix(l) } catch (e: Exception) { } }
     override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
     override fun onProviderEnabled(p: String) {}
     override fun onProviderDisabled(p: String) {}
