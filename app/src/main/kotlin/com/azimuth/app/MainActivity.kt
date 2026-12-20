@@ -213,6 +213,7 @@ class CompassView(c: Context) : View(c) {
                 i % 30 == 0 -> lab(i, r - 66f, "$i°", num)
             }
         }
+        for (j in intArrayOf(45, 135, 225, 315)) lab(j, r - 110f, short[j / 45], inter)
         cv.restore()
 
         cv.drawPath(Path().apply { moveTo(cx, cy - r + 8f); lineTo(cx - 18f, cy - r - 30f); lineTo(cx + 18f, cy - r - 30f); close() }, fill)
