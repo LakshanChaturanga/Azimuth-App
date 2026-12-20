@@ -433,7 +433,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var gz = 9.8f
     private val rm = FloatArray(9); private val rm2 = FloatArray(9); private val ori = FloatArray(3)
     private val hd = Handler(Looper.getMainLooper())
-    private var radar: MediaPlayer? = null
+    private var radarId = 0
+    private var radarStream = 0
     private var sp: SoundPool? = null
     private var zinId = 0
     private var zoutId = 0
@@ -442,7 +443,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val radarLoop = object : Runnable {
         override fun run() {
             if (soundOn && curTab == 1) {
-                try { radar?.let { if (it.isPlaying) it.seekTo(0); it.start() } } catch (e: Exception) { }
+                sp?.let { p -> p.stop(radarStream); radarStream = p.play(radarId, 0.8f, 0.8f, 2, 0, 1f) }
             }
             hd.postDelayed(this, 4000)
         }
@@ -451,7 +452,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun radarSync() {
         hd.removeCallbacks(radarLoop)
         if (soundOn && curTab == 1) hd.post(radarLoop)
-        else try { radar?.pause() } catch (e: Exception) { }
+        else sp?.stop(radarStream)
     }
 
     override fun onCreate(b: Bundle?) {
@@ -462,12 +463,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         compass = CompassView(this); cal = CalView(this); map = MapView(this)
 
-        radar = MediaPlayer.create(this, R.raw.radar)?.apply { setVolume(0.6f, 0.6f) }
         sp = SoundPool.Builder().setMaxStreams(2).setAudioAttributes(
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
         ).build()
+        sp!!.setOnLoadCompleteListener { _, id, status -> if (status == 0 && id == radarId) runOnUiThread { radarSync() } }
         zinId = sp!!.load(this, R.raw.zoom_in, 1)
         zoutId = sp!!.load(this, R.raw.zoom_out, 1)
+        radarId = sp!!.load(this, R.raw.radar, 1)
         map.onZoom = { zin -> if (soundOn) sp?.play(if (zin) zinId else zoutId, 1f, 1f, 1, 0, 1f) }
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
@@ -628,13 +630,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         super.onPause(); sm.unregisterListener(this)
         if (!Track.running) { try { lm.removeUpdates(this) } catch (e: Exception) { }; locOn = false }
         hd.removeCallbacks(radarLoop)
-        try { radar?.pause() } catch (e: Exception) { }
+        sp?.stop(radarStream)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         hd.removeCallbacks(radarLoop)
-        radar?.release(); radar = null
         sp?.release(); sp = null
     }
 
