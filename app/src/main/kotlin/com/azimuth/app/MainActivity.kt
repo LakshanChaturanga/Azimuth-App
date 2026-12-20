@@ -56,14 +56,21 @@ class CompassView(c: Context) : View(c) {
     private var ang = 0f
     private var vel = 0f
     private var last = 0L
-    private val tick = paint(G, stroke = 2f)
+    private val white = 0xFFFFFFFF.toInt()
+    private val redC = 0xFFFF4D4D.toInt()
+    private val tick = paint(G, stroke = 3f)
     private val tickDim = paint(GD, stroke = 2f)
-    private val label = paint(GT, 34f)
-    private val cardinal = paint(G, 52f, true)
-    private val big = paint(G, 92f, true)
+    private val num = paint(white, 32f)
+    private val card = paint(G, 68f, true)
+    private val north = paint(redC, 80f, true)
+    private val inter = paint(GT, 40f, true)
+    private val big = paint(white, 120f, true)
+    private val nameP = paint(G, 44f, true)
     private val small = paint(GT, 30f)
     private val fill = paint(G).apply { style = Paint.Style.FILL }
-    private val names = arrayOf("N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSW","SW","WSW","W","WNW","NW","NNW")
+    private val redFill = paint(redC).apply { style = Paint.Style.FILL }
+    private val full = arrayOf("NORTH", "NORTH-EAST", "EAST", "SOUTH-EAST", "SOUTH", "SOUTH-WEST", "WEST", "NORTH-WEST")
+    private val short = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
     init { setOnClickListener { S.useTrue = !S.useTrue } }
 
@@ -73,49 +80,56 @@ class CompassView(c: Context) : View(c) {
         last = now
         val target = S.heading + if (S.useTrue) S.declination else 0f
         val d = ((target - ang + 540f) % 360f + 360f) % 360f - 180f
-        // spring-damper physics: dial lags slightly, overshoots, and trembles with shaking
         vel += (95f * d - 11f * vel) * dt
         vel += (Math.random().toFloat() - 0.5f) * S.shake * 700f * dt
         ang = ((ang + vel * dt) % 360f + 360f) % 360f
 
         cv.drawColor(BG)
         val w = width.toFloat(); val h = height.toFloat()
-        val cx = w / 2; val cy = h * 0.42f
-        val r = min(w, h) * 0.44f
+        val cx = w / 2; val cy = h * 0.40f
+        val r = min(w, h) * 0.42f
         for (i in 0..5) { tick.alpha = 14 * (6 - i); cv.drawCircle(cx, cy, r + i * 3f, tick) }
         tick.alpha = 255
         cv.drawCircle(cx, cy, r, tick)
-        cv.drawCircle(cx, cy, r * 0.62f, tickDim)
+        cv.drawCircle(cx, cy, r * 0.55f, tickDim)
+
+        fun lab(deg: Int, rr: Float, t: String, p: Paint) {
+            cv.save(); cv.rotate(deg.toFloat(), cx, cy)
+            cv.drawText(t, cx, cy - rr + p.textSize * 0.35f, p)
+            cv.restore()
+        }
 
         cv.save()
         cv.rotate(-ang, cx, cy)
         for (i in 0 until 360 step 2) {
-            val len = when { i % 30 == 0 -> 30f; i % 10 == 0 -> 20f; else -> 9f }
-            cv.drawLine(cx, cy - r, cx, cy - r + len, if (i % 10 == 0) tick else tickDim)
-            if (i % 30 == 0) {
-                cv.save(); cv.rotate(i.toFloat(), cx, cy)
-                val t = when (i) { 0 -> "N"; 90 -> "E"; 180 -> "S"; 270 -> "W"; else -> i.toString() }
-                val p = if (i % 90 == 0) cardinal else label
-                cv.drawText(t, cx, cy - r + 78f, p)
-                cv.restore()
+            cv.save(); cv.rotate(i.toFloat(), cx, cy)
+            if (i == 0) {
+                cv.drawPath(Path().apply { moveTo(cx, cy - r + 4f); lineTo(cx - 16f, cy - r + 44f); lineTo(cx + 16f, cy - r + 44f); close() }, redFill)
+            } else {
+                val len = when { i % 30 == 0 -> 34f; i % 10 == 0 -> 22f; else -> 10f }
+                cv.drawLine(cx, cy - r, cx, cy - r + len, if (i % 10 == 0) tick else tickDim)
             }
-            cv.rotate(2f, cx, cy)
+            cv.restore()
+            when {
+                i % 90 == 0 -> lab(i, r - 105f, short[i / 45], if (i == 0) north else card)
+                i % 45 == 0 -> lab(i, r - 110f, short[i / 45], inter)
+                i % 30 == 0 -> lab(i, r - 66f, "$i°", num)
+            }
         }
         cv.restore()
 
-        val tri = Path().apply {
-            moveTo(cx, cy - r + 6f); lineTo(cx - 16f, cy - r - 26f); lineTo(cx + 16f, cy - r - 26f); close()
-        }
-        cv.drawPath(tri, fill)
+        cv.drawPath(Path().apply { moveTo(cx, cy - r + 8f); lineTo(cx - 18f, cy - r - 30f); lineTo(cx + 18f, cy - r - 30f); close() }, fill)
         cv.drawLine(cx - 22f, cy, cx + 22f, cy, tick)
         cv.drawLine(cx, cy - 22f, cx, cy + 22f, tick)
 
         val disp = ((target % 360f) + 360f) % 360f
-        cv.drawText("${disp.roundToInt() % 360}°", cx, cy + r + 120f, big)
-        cv.drawText("${names[((disp + 11.25f) / 22.5f).toInt() % 16]}  ·  ${if (S.useTrue) "TRUE" else "MAG"} (tap)", cx, cy + r + 170f, small)
+        val idx = ((disp + 22.5f) / 45f).toInt() % 8
+        cv.drawText("${disp.roundToInt() % 360}°", cx, cy + r + 135f, big)
+        cv.drawText("${short[idx]}  ·  ${full[idx]}", cx, cy + r + 195f, nameP)
+        cv.drawText("${if (S.useTrue) "TRUE NORTH" else "MAGNETIC NORTH"}  (tap to switch)", cx, cy + r + 240f, small)
         val l = S.loc
         val coords = if (l != null) "%.5f, %.5f".format(l.latitude, l.longitude) else "location off"
-        cv.drawText(coords, cx, cy + r + 215f, small)
+        cv.drawText(coords, cx, cy + r + 280f, small)
         postInvalidateOnAnimation()
     }
 }
@@ -252,7 +266,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         })
         titleBox.addView(TextView(this).apply {
-            text = "Created by Lakshan Chaturanga"; setTextColor(GT); textSize = 10f
+            text = "by Lakshan Chaturanga"; setTextColor(GT); textSize = 10f
             typeface = Typeface.MONOSPACE
         })
         top.addView(titleBox)
