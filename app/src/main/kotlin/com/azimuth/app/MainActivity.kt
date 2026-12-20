@@ -71,12 +71,17 @@ object Tracker {
     private var lastT = 0L
     private var fixT = 0L
     private var outliers = 0
+    var shownSpeed = 0f
+    private var prevLat = 0.0
+    private var prevLon = 0.0
+    private var prevT = 0L
 
     // Gyro: change of travel direction, measured around the gravity axis (works in a pocket or a hand)
     fun turn(d: Float) { if (!bearing.isNaN()) bearing = ((bearing + d) % 360f + 360f) % 360f }
 
     var still = false
     fun isStill() = still && speed < 2f
+    fun displaySpeed() = if (System.currentTimeMillis() - fixT > 3000) 0f else shownSpeed
     fun moving(nowMs: Long) = speed > 0.8f && !bearing.isNaN() && nowMs - fixT < 3000 && !isStill()
 
     // Between GPS fixes: keep moving along the gyro-corrected bearing at the last GPS speed
@@ -100,7 +105,21 @@ object Tracker {
         val a = max(l.accuracy, 3f).toDouble()
         val sp = if (l.hasSpeed()) l.speed else 0f
         val spAcc = if (Build.VERSION.SDK_INT >= 26 && l.hasSpeedAccuracy()) l.speedAccuracyMetersPerSecond else 0f
-        val moved = sp > max(1.0f, 2f * spAcc)
+        val moved = sp > max(0.8f, 1.5f * spAcc)
+        // speed shown on screen: GPS speed, or worked out from the distance between fixes when the phone gives none
+        val nowMs = System.currentTimeMillis()
+        var raw = if (l.hasSpeed()) l.speed else -1f
+        if (raw < 0f && prevT > 0L) {
+            val dts = (nowMs - prevT) / 1000f
+            if (dts in 0.5f..5f) {
+                val r0 = FloatArray(1)
+                Location.distanceBetween(prevLat, prevLon, l.latitude, l.longitude, r0)
+                raw = min(r0[0] / dts, 60f)
+            }
+        }
+        prevLat = l.latitude; prevLon = l.longitude; prevT = nowMs
+        val shownTarget = if (raw < 0.3f || (still && raw < 2f)) 0f else raw
+        shownSpeed += (shownTarget - shownSpeed) * 0.5f
         if (!has) { lat = l.latitude; lon = l.longitude; varM = a * a; has = true }
         else {
             val r = FloatArray(1)
@@ -426,7 +445,7 @@ class MapView(c: Context) : View(c) {
     private fun drawPanel(cv: Canvas) {
         val rows = ArrayList<Pair<String, String>>()
         val l = S.loc
-        rows.add("SPEED" to if (Tracker.has) "%.1f km/h".format(Tracker.speed * 3.6f) else "--")
+        rows.add("SPEED" to if (Tracker.has) "%.1f km/h".format(Tracker.displaySpeed() * 3.6f) else "--")
         rows.add("GPS" to if (l != null) "±${l.accuracy.roundToInt()} m" else "--")
         if (l != null && l.hasAltitude()) rows.add("ALTITUDE" to "${l.altitude.roundToInt()} m")
         rows.add("HEADING" to "${(((S.heading + S.declination) % 360f + 360f) % 360f).roundToInt() % 360}°")
