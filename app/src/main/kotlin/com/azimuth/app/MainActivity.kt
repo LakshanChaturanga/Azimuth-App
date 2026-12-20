@@ -16,7 +16,15 @@ import android.hardware.GeomagneticField
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.SoundPool
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -57,29 +65,33 @@ object Tracker {
     var varM = 0.0
     var speed = 0f
     var acc = 0f
+    var bearing = Float.NaN
     private var lastT = 0L
-    private var bearingRef = Float.NaN
-    private var headRef = 0f
-    private fun angDiff(a: Float, b: Float) = ((a - b + 540f) % 360f + 360f) % 360f - 180f
+    private var fixT = 0L
 
-    // Between GPS fixes: dead-reckon with the last GPS speed, turning with the gyro-fused heading
-    fun predict(nowMs: Long, heading: Float) {
+    // Gyro: change of travel direction, measured around the gravity axis (works in a pocket or a hand)
+    fun turn(d: Float) { if (!bearing.isNaN()) bearing = ((bearing + d) % 360f + 360f) % 360f }
+
+    fun moving(nowMs: Long) = speed > 0.8f && !bearing.isNaN() && nowMs - fixT < 4000
+
+    // Between GPS fixes: keep moving along the gyro-corrected bearing at the last GPS speed
+    fun predict(nowMs: Long) {
         if (!has) return
-        val dt = ((nowMs - lastT) / 1000f).coerceIn(0f, 2f)
+        val dt = ((nowMs - lastT) / 1000f).coerceIn(0f, 1f)
         if (dt <= 0f) return
         lastT = nowMs
-        if (speed > 0.8f && !bearingRef.isNaN()) {
-            val b = Math.toRadians((bearingRef + angDiff(heading, headRef)).toDouble())
+        if (moving(nowMs)) {
+            val br = Math.toRadians(bearing.toDouble())
             val d = (speed * dt).toDouble()
-            lat += cos(b) * d / 110540.0
-            lon += sin(b) * d / (111320.0 * cos(Math.toRadians(lat)))
+            lat += cos(br) * d / 110540.0
+            lon += sin(br) * d / (111320.0 * cos(Math.toRadians(lat)))
             varM += (d * 0.35).pow(2)
         }
         varM += 0.6 * dt
     }
 
-    // Kalman-style blend of the GPS fix with the predicted position, weighted by GPS accuracy
-    fun update(l: Location, heading: Float) {
+    // Kalman-style blend of each GPS fix with the predicted position, weighted by GPS accuracy
+    fun update(l: Location) {
         val a = max(l.accuracy, 3f).toDouble()
         if (!has) { lat = l.latitude; lon = l.longitude; varM = a * a; has = true }
         else {
@@ -88,10 +100,42 @@ object Tracker {
             varM = (1 - k) * varM
         }
         acc = l.accuracy
-        lastT = System.currentTimeMillis()
+        fixT = System.currentTimeMillis(); lastT = fixT
         speed = if (l.hasSpeed()) l.speed else 0f
-        if (l.hasBearing() && speed > 1.0f) { bearingRef = l.bearing; headRef = heading }
-        else if (speed <= 0.8f) bearingRef = Float.NaN
+        if (l.hasBearing() && speed > 1.0f) {
+            if (bearing.isNaN()) bearing = l.bearing
+            else {
+                val d = ((l.bearing - bearing + 540f) % 360f + 360f) % 360f - 180f
+                bearing = ((bearing + 0.5f * d) % 360f + 360f) % 360f
+            }
+        } else if (speed <= 0.8f) bearing = Float.NaN
+    }
+}
+
+object Track {
+    val pts = ArrayList<DoubleArray>()
+    var dist = 0f
+    var running = false
+
+    fun add(lat: Double, lon: Double, acc: Float, speed: Float) {
+        if (pts.isNotEmpty()) {
+            val q = pts.last(); val r = FloatArray(1)
+            Location.distanceBetween(q[0], q[1], lat, lon, r)
+            val minStep = if (speed < 0.5f) max(acc, 6f) else max(2.5f, min(acc * 0.5f, 10f))
+            if (r[0] < minStep) return
+            dist += r[0]
+        }
+        pts.add(doubleArrayOf(lat, lon))
+    }
+    fun clear() { pts.clear(); dist = 0f }
+
+    fun onFix(l: Location) {
+        S.loc = l
+        S.declination = GeomagneticField(l.latitude.toFloat(), l.longitude.toFloat(), l.altitude.toFloat(), System.currentTimeMillis()).declination
+        if (l.accuracy <= 50f) {
+            Tracker.update(l)
+            if (running && l.accuracy <= 30f) add(Tracker.lat, Tracker.lon, l.accuracy, l.speed)
+        }
     }
 }
 
@@ -228,18 +272,30 @@ class CalView(c: Context) : View(c) {
 }
 
 class MapView(c: Context) : View(c) {
-    val pts = ArrayList<DoubleArray>()
-    var dist = 0f
-    var tracking = false
     var follow = false
+    var manual = false
+    var onZoom: ((Boolean) -> Unit)? = null
     private var sc = 6f
+    private var tgt = 6f
+    private var pinch = 1f
+    private val scaler = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(d: ScaleGestureDetector): Boolean { pinch = 1f; return true }
+        override fun onScale(d: ScaleGestureDetector): Boolean { pinch *= d.scaleFactor; zoom(d.scaleFactor, false); return true }
+        override fun onScaleEnd(d: ScaleGestureDetector) { if (abs(pinch - 1f) > 0.05f) onZoom?.invoke(pinch > 1f) }
+    })
     private val grid = paint(0xFF0A2E12.toInt(), stroke = 1.5f)
     private val ring = paint(0xFF1B7A2E.toInt(), stroke = 2f)
-    private val route = paint(G, stroke = 9f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
-    private val glow = paint(0x3339FF14, stroke = 28f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val glow = paint(0x3339FF14, stroke = 30f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val outline = paint(0xFF010603.toInt(), stroke = 20f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val route = paint(G, stroke = 11f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val core = paint(0xFFE8FFE0.toInt(), stroke = 3f).apply { strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     private val fill = paint(G).apply { style = Paint.Style.FILL }
     private val white = paint(0xFFFFFFFF.toInt()).apply { style = Paint.Style.FILL }
+    private val whiteS = paint(0xFFFFFFFF.toInt(), stroke = 6f)
+    private val accF = paint(0x2239FF14).apply { style = Paint.Style.FILL }
+    private val accS = paint(0x8839FF14.toInt(), stroke = 2f)
     private val txt = paint(GT, 26f)
+    private val txtB = paint(0xFFFFFFFF.toInt(), 28f, true)
     private val lab = paint(GT, 24f).apply { textAlign = Paint.Align.LEFT }
     private val valP = paint(0xFFFFFFFF.toInt(), 26f, true).apply { textAlign = Paint.Align.RIGHT }
     private val head = paint(G, 26f, true).apply { textAlign = Paint.Align.LEFT }
@@ -247,17 +303,15 @@ class MapView(c: Context) : View(c) {
     private val panelB = paint(GD, stroke = 2f)
     private val steps = doubleArrayOf(1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0)
 
-    fun add(lat: Double, lon: Double, acc: Float, speed: Float) {
-        if (pts.isNotEmpty()) {
-            val q = pts.last(); val r = FloatArray(1)
-            Location.distanceBetween(q[0], q[1], lat, lon, r)
-            val minStep = if (speed < 0.5f) max(acc, 6f) else max(2.5f, min(acc * 0.5f, 10f))
-            if (r[0] < minStep) return
-            dist += r[0]
-        }
-        pts.add(doubleArrayOf(lat, lon)); invalidate()
+    override fun onTouchEvent(ev: MotionEvent): Boolean { scaler.onTouchEvent(ev); return true }
+
+    fun zoom(f: Float, sound: Boolean = true) {
+        if (!manual) { manual = true; tgt = sc }
+        tgt = (tgt * f).coerceIn(0.002f, 200f)
+        if (sound) onZoom?.invoke(f > 1f)
+        invalidate()
     }
-    fun clear() { pts.clear(); dist = 0f; invalidate() }
+    fun fit() { manual = false; invalidate() }
 
     private fun drawPanel(cv: Canvas) {
         val rows = ArrayList<Pair<String, String>>()
@@ -273,6 +327,7 @@ class MapView(c: Context) : View(c) {
         if (!S.press.isNaN()) rows.add("PRESSURE" to "${S.press.roundToInt()} hPa")
         if (!S.light.isNaN()) rows.add("LIGHT" to "${S.light.roundToInt()} lx")
         if (!S.gyro.isNaN()) rows.add("GYRO" to "${S.gyro.roundToInt()} °/s")
+        val dist = Track.dist
         rows.add("DISTANCE" to if (dist >= 1000) "%.2f km".format(dist / 1000) else "${dist.roundToInt()} m")
         val x = 14f; val y = 14f; val pw = 340f; val rh = 40f
         val ph = 54f + rows.size * rh
@@ -288,19 +343,20 @@ class MapView(c: Context) : View(c) {
 
     private fun arrow(cv: Canvas, x: Float, y: Float, deg: Float) {
         cv.save(); cv.translate(x, y); cv.rotate(deg)
-        cv.drawPath(Path().apply { moveTo(0f, -40f); lineTo(-18f, 16f); lineTo(0f, 7f); lineTo(18f, 16f); close() }, white)
+        cv.drawPath(Path().apply { moveTo(0f, -44f); lineTo(-20f, 18f); lineTo(0f, 8f); lineTo(20f, 18f); close() }, white)
         cv.restore()
     }
 
     override fun onDraw(cv: Canvas) {
         cv.drawColor(BG)
+        val pts = Track.pts
         val w = width.toFloat(); val h = height.toFloat()
         val cx = w * 0.56f; val cy = h * 0.43f
         val half = min(w * 0.40f, h * 0.36f)
         val cur = if (Tracker.has) doubleArrayOf(Tracker.lat, Tracker.lon) else null
         val origin = if (follow && cur != null) cur else if (pts.isNotEmpty()) pts[0] else cur
         if (origin == null) {
-            cv.drawText(if (tracking) "Waiting for GPS fix…" else "Tap START to begin mapping", cx, h * 0.8f, txt)
+            cv.drawText(if (Track.running) "Waiting for GPS fix…" else "Tap START to begin mapping", cx, h * 0.8f, txt)
             drawPanel(cv); postInvalidateOnAnimation(); return
         }
         val k = cos(Math.toRadians(origin[0]))
@@ -310,8 +366,10 @@ class MapView(c: Context) : View(c) {
         var maxR = 30f
         for (p in pts) maxR = max(maxR, hypot(px(p), py(p)))
         if (cur != null) maxR = max(maxR, hypot(px(cur), py(cur)))
-        val target = (half / (maxR * 1.2f)).coerceIn(0.002f, 60f)
-        sc += (target - sc) * 0.08f
+        val auto = (half / (maxR * 1.2f)).coerceIn(0.002f, 60f)
+        val goal = if (manual) tgt else auto
+        sc += (goal - sc) * 0.15f
+        if (!manual) tgt = sc
 
         var step = steps.last()
         for (st in steps) if (st * sc >= 80) { step = st; break }
@@ -328,23 +386,30 @@ class MapView(c: Context) : View(c) {
             i++
         }
         cv.drawText("N ▲", w - 70f, 60f, txt)
+        cv.drawText(if (manual) "ZOOM: MANUAL" else "ZOOM: AUTO", w - 130f, 100f, txt)
 
         fun sx(p: DoubleArray) = cx + px(p) * sc
         fun sy(p: DoubleArray) = cy + py(p) * sc
         if (pts.isNotEmpty()) {
             val path = Path()
             for (j in pts.indices) { if (j == 0) path.moveTo(sx(pts[j]), sy(pts[j])) else path.lineTo(sx(pts[j]), sy(pts[j])) }
-            if (tracking && cur != null) path.lineTo(sx(cur), sy(cur))
-            cv.drawPath(path, glow); cv.drawPath(path, route)
+            if (Track.running && cur != null) path.lineTo(sx(cur), sy(cur))
+            cv.drawPath(path, glow); cv.drawPath(path, outline); cv.drawPath(path, route); cv.drawPath(path, core)
             val st = pts[0]
-            cv.drawCircle(sx(st), sy(st), 14f, paint(GT, stroke = 5f))
-            cv.drawText("START", sx(st), sy(st) - 26f, txt)
+            cv.drawCircle(sx(st), sy(st), 16f, whiteS)
+            cv.drawCircle(sx(st), sy(st), 7f, fill)
+            cv.drawText("START", sx(st), sy(st) - 30f, txtB)
         }
         if (cur != null) {
             val ex = sx(cur); val ey = sy(cur)
-            cv.drawCircle(ex, ey, 24f + 8f * sin(System.nanoTime() / 3e8f), paint(0x6639FF14, stroke = 4f))
-            cv.drawCircle(ex, ey, 12f, fill)
-            arrow(cv, ex, ey - 52f, (S.heading + S.declination))
+            val ar = (Tracker.acc * sc).coerceIn(0f, w)
+            if (ar > 20f) { cv.drawCircle(ex, ey, ar, accF); cv.drawCircle(ex, ey, ar, accS) }
+            cv.drawCircle(ex, ey, 30f + 8f * sin(System.nanoTime() / 3e8f), paint(0x6639FF14, stroke = 4f))
+            cv.drawCircle(ex, ey, 20f, white)
+            cv.drawCircle(ex, ey, 13f, fill)
+            val dir = if (Tracker.speed > 1f && !Tracker.bearing.isNaN()) Tracker.bearing else S.heading + S.declination
+            arrow(cv, ex, ey - 62f, dir)
+            cv.drawText("YOU", ex, ey + 62f, txtB)
         }
         drawPanel(cv)
         postInvalidateOnAnimation()
@@ -358,13 +423,36 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var cal: CalView
     private lateinit var map: MapView
     private lateinit var mapBar: LinearLayout
+    private lateinit var zoomBar: LinearLayout
     private lateinit var content: FrameLayout
+    private var trackBtn: TextView? = null
     private val tabs = ArrayList<TextView>()
     private var locOn = false
     private var sx = 0f; private var sy = 0f; private var first = true
     private val gv = FloatArray(3)
     private var gz = 9.8f
     private val rm = FloatArray(9); private val rm2 = FloatArray(9); private val ori = FloatArray(3)
+    private val hd = Handler(Looper.getMainLooper())
+    private var radar: MediaPlayer? = null
+    private var sp: SoundPool? = null
+    private var zinId = 0
+    private var zoutId = 0
+    private var soundOn = true
+    private var curTab = 2
+    private val radarLoop = object : Runnable {
+        override fun run() {
+            if (soundOn && curTab == 1) {
+                try { radar?.let { if (it.isPlaying) it.seekTo(0); it.start() } } catch (e: Exception) { }
+            }
+            hd.postDelayed(this, 4000)
+        }
+    }
+
+    private fun radarSync() {
+        hd.removeCallbacks(radarLoop)
+        if (soundOn && curTab == 1) hd.post(radarLoop)
+        else try { radar?.pause() } catch (e: Exception) { }
+    }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -373,6 +461,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         compass = CompassView(this); cal = CalView(this); map = MapView(this)
+
+        radar = MediaPlayer.create(this, R.raw.radar)?.apply { setVolume(0.6f, 0.6f) }
+        sp = SoundPool.Builder().setMaxStreams(2).setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+        ).build()
+        zinId = sp!!.load(this, R.raw.zoom_in, 1)
+        zoutId = sp!!.load(this, R.raw.zoom_out, 1)
+        map.onZoom = { zin -> if (soundOn) sp?.play(if (zin) zinId else zoutId, 1f, 1f, 1, 0, 1f) }
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(36), dp(16), dp(8)) }
@@ -391,17 +487,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         content = FrameLayout(this)
         content.addView(compass); content.addView(cal); content.addView(map)
+
         mapBar = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(60)) }
-        var trackBtn: TextView? = null
         trackBtn = btn("START") {
-            if (map.tracking) { map.tracking = false; trackBtn!!.text = "START" }
-            else if (!hasPerm()) requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1)
+            if (Track.running) stopTracking()
+            else if (!hasPerm()) askPerms()
             else if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) askEnableLocation()
-            else { startLoc(); map.tracking = true; trackBtn!!.text = "STOP"; if (Tracker.has) map.add(Tracker.lat, Tracker.lon, Tracker.acc, 0f); map.invalidate() }
+            else startTracking()
         }
         mapBar.addView(trackBtn)
         mapBar.addView(View(this), LinearLayout.LayoutParams(dp(10), 1))
-        mapBar.addView(btn("CLEAR") { map.clear() })
+        mapBar.addView(btn("CLEAR") { Track.clear(); map.invalidate() })
         var viewBtn: TextView? = null
         viewBtn = btn("VIEW: START") {
             map.follow = !map.follow
@@ -411,6 +507,21 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         mapBar.addView(View(this), LinearLayout.LayoutParams(dp(10), 1))
         mapBar.addView(viewBtn)
         content.addView(mapBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        zoomBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val sz = dp(52)
+        fun addMini(v: TextView) = zoomBar.addView(v, LinearLayout.LayoutParams(sz, sz).apply { bottomMargin = dp(10) })
+        addMini(mini("+", 24f) { map.zoom(1.6f) })
+        addMini(mini("−", 24f) { map.zoom(1f / 1.6f) })
+        addMini(mini("FIT", 12f) { map.fit() })
+        var sndBtn: TextView? = null
+        sndBtn = mini("🔊", 20f) {
+            soundOn = !soundOn
+            sndBtn!!.text = if (soundOn) "🔊" else "🔇"
+            radarSync()
+        }
+        addMini(sndBtn)
+        content.addView(zoomBar, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(10) })
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val nav = LinearLayout(this).apply { setPadding(0, dp(6), 0, dp(14)) }
@@ -424,8 +535,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         root.addView(nav)
         setContentView(root)
         show(2)
-        if (hasPerm()) startLoc()
-        else requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1)
+        if (hasPerm()) startLoc() else askPerms()
     }
 
     private fun btn(t: String, f: () -> Unit) = TextView(this).apply {
@@ -436,15 +546,32 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         setOnClickListener { f() }
     }
 
+    private fun mini(t: String, size: Float, f: () -> Unit) = TextView(this).apply {
+        text = t; setTextColor(G); textSize = size; gravity = Gravity.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setStroke(dp(1), G); setColor(0xCC031008.toInt()) }
+        setOnClickListener { f() }
+    }
+
     private fun show(i: Int) {
+        curTab = i
         compass.visibility = if (i == 0) View.VISIBLE else View.GONE
         map.visibility = if (i == 1) View.VISIBLE else View.GONE
         mapBar.visibility = if (i == 1) View.VISIBLE else View.GONE
+        zoomBar.visibility = if (i == 1) View.VISIBLE else View.GONE
         cal.visibility = if (i == 2) View.VISIBLE else View.GONE
         tabs.forEachIndexed { k, t -> t.setTextColor(if (k == i) G else GD) }
+        radarSync()
     }
 
     private fun hasPerm() = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun askPerms() {
+        val p = if (Build.VERSION.SDK_INT >= 33)
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.POST_NOTIFICATIONS)
+        else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        requestPermissions(p, 1)
+    }
 
     private fun askEnableLocation() {
         AlertDialog.Builder(this).setTitle("Turn on location")
@@ -453,9 +580,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             .setNegativeButton("Cancel", null).show()
     }
 
+    // Tracking runs in a foreground service, so it keeps going with the screen off
+    private fun startTracking() {
+        try { lm.removeUpdates(this) } catch (e: Exception) { }
+        locOn = false
+        val i = Intent(this, TrackService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        Track.running = true
+        if (Tracker.has) Track.add(Tracker.lat, Tracker.lon, Tracker.acc, 0f)
+        trackBtn?.text = "STOP"
+    }
+
+    private fun stopTracking() {
+        stopService(Intent(this, TrackService::class.java))
+        Track.running = false
+        trackBtn?.text = "START"
+        startLoc()
+    }
+
     @Suppress("MissingPermission")
     private fun startLoc() {
-        if (locOn || !hasPerm()) return
+        if (locOn || Track.running || !hasPerm()) return
         try {
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this)
             locOn = true
@@ -475,11 +620,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         for (t in intArrayOf(Sensor.TYPE_RELATIVE_HUMIDITY, Sensor.TYPE_AMBIENT_TEMPERATURE, Sensor.TYPE_PRESSURE, Sensor.TYPE_LIGHT, Sensor.TYPE_GYROSCOPE))
             sm.getDefaultSensor(t)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         locOn = false; startLoc()
+        trackBtn?.text = if (Track.running) "STOP" else "START"
+        radarSync()
     }
 
     override fun onPause() {
         super.onPause(); sm.unregisterListener(this)
-        if (!map.tracking) { try { lm.removeUpdates(this) } catch (e: Exception) { }; locOn = false }
+        if (!Track.running) { try { lm.removeUpdates(this) } catch (e: Exception) { }; locOn = false }
+        hd.removeCallbacks(radarLoop)
+        try { radar?.pause() } catch (e: Exception) { }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        hd.removeCallbacks(radarLoop)
+        radar?.release(); radar = null
+        sp?.release(); sp = null
     }
 
     override fun onSensorChanged(e: SensorEvent) {
@@ -492,7 +648,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 if (first) { sx = cos(a); sy = sin(a); first = false }
                 else { sx += (cos(a) - sx) * 0.35f; sy += (sin(a) - sy) * 0.35f }
                 S.heading = ((Math.toDegrees(atan2(sy, sx).toDouble()).toFloat()) + 360f) % 360f
-                Tracker.predict(System.currentTimeMillis(), S.heading)
                 S.covered[(S.heading / 30f).toInt().coerceIn(0, 11)] = true
                 if (!S.calibrated && S.prog() >= 0.95f) { S.calibrated = true; runOnUiThread { show(0) } }
             }
@@ -517,14 +672,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     override fun onAccuracyChanged(s: Sensor, acc: Int) { if (s.type == Sensor.TYPE_MAGNETIC_FIELD) S.accuracy = acc }
 
-    override fun onLocationChanged(l: Location) {
-        S.loc = l
-        S.declination = GeomagneticField(l.latitude.toFloat(), l.longitude.toFloat(), l.altitude.toFloat(), System.currentTimeMillis()).declination
-        if (l.accuracy <= 50f) {
-            Tracker.update(l, S.heading)
-            if (map.tracking && l.accuracy <= 30f) map.add(Tracker.lat, Tracker.lon, l.accuracy, l.speed)
-        }
-    }
+    override fun onLocationChanged(l: Location) { Track.onFix(l) }
     override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
     override fun onProviderEnabled(p: String) {}
     override fun onProviderDisabled(p: String) {}
